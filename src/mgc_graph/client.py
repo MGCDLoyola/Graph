@@ -95,6 +95,14 @@ class GraphClient:
     ) -> dict[str, Any]:
         return self._request("PUT", endpoint, json=json)
 
+    def subir_contenido(self, endpoint: str, datos: bytes) -> dict[str, Any]:
+        return self._request(
+            "PUT",
+            endpoint,
+            data=datos,
+            extra_headers={"Content-Type": "application/octet-stream"},
+        )
+
     def subir_fragmento(
         self,
         url: str,

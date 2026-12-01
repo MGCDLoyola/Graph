@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from .client import GraphClient
+from .constants import UPLOAD_CHUNK_SIZE
 from .exceptions import RequestError, SharePointError
+
+BIBLIOTECA_PREDETERMINADA = "Documentos compartidos"
+SUBIDA_SIMPLE_MAXIMA = 4 * 1024 * 1024
 
 
 class SharePoint:
@@ -19,6 +24,7 @@ class SharePoint:
         self._site_id: str | None = None
         self._list_ids: dict[str, str] = {}
         self._columns_cache: dict[str, list[dict[str, Any]]] = {}
+        self._drive_ids: dict[str, str] = {}
 
     def obtener_elementos(
         self,
@@ -203,6 +209,82 @@ class SharePoint:
                 f"de la lista '{list_name}': {exc}"
             ) from exc
 
+    def subir_archivo(
+        self,
+        ruta_remota: str,
+        origen: str | Path | bytes,
+        *,
+        biblioteca: str = BIBLIOTECA_PREDETERMINADA,
+    ) -> dict[str, Any]:
+        ruta = "/".join(p for p in ruta_remota.replace("\\", "/").split("/") if p)
+        _, _, nombre = ruta.rpartition("/")
+
+        if not nombre:
+            raise SharePointError(f"Ruta remota inválida: {ruta_remota!r}")
+
+        if isinstance(origen, (bytes, bytearray)):
+            contenido = bytes(origen)
+        else:
+            path = Path(origen)
+            if not path.is_file():
+                raise SharePointError(f"No se encontró el archivo: {path}")
+            contenido = path.read_bytes()
+
+        drive_id = self._obtener_id_biblioteca(biblioteca)
+
+        base = f"/drives/{drive_id}/root:/{quote(ruta, safe='/')}:"
+        total = len(contenido)
+
+        try:
+            if total <= SUBIDA_SIMPLE_MAXIMA:
+                return self._client.subir_contenido(
+                    f"{base}/content?@microsoft.graph.conflictBehavior=replace",
+                    contenido,
+                )
+
+            sesion = self._client.crear(
+                f"{base}/createUploadSession",
+                json={
+                    "item": {
+                        "@microsoft.graph.conflictBehavior": "replace",
+                        "name": nombre,
+                    }
+                },
+            )
+
+            resultado: dict[str, Any] = {}
+
+            for inicio in range(0, total, UPLOAD_CHUNK_SIZE):
+                fin = min(inicio + UPLOAD_CHUNK_SIZE, total) - 1
+                resultado = self._client.subir_fragmento(
+                    sesion["uploadUrl"], contenido[inicio:fin + 1], inicio, fin, total
+                )
+
+            return resultado
+
+        except RequestError as exc:
+            raise SharePointError(
+                f"Error al subir '{ruta}' a la biblioteca '{biblioteca}': {exc}"
+            ) from exc
+
+    def eliminar_archivo(
+        self,
+        ruta_remota: str,
+        *,
+        biblioteca: str = BIBLIOTECA_PREDETERMINADA,
+    ) -> None:
+        ruta = "/".join(p for p in ruta_remota.replace("\\", "/").split("/") if p)
+        drive_id = self._obtener_id_biblioteca(biblioteca)
+
+        try:
+            self._client.eliminar(
+                f"/drives/{drive_id}/root:/{quote(ruta, safe='/')}"
+            )
+        except RequestError as exc:
+            raise SharePointError(
+                f"Error al eliminar '{ruta}' de la biblioteca '{biblioteca}': {exc}"
+            ) from exc
+
     @property
     def id_sitio(self) -> str:
         if self._site_id is None:
@@ -231,6 +313,31 @@ class SharePoint:
             ) from exc
 
         return response["id"]
+
+    def _obtener_id_biblioteca(self, biblioteca: str) -> str:
+        if biblioteca in self._drive_ids:
+            return self._drive_ids[biblioteca]
+
+        try:
+            response = self._client.obtener(f"/sites/{self.id_sitio}/drives")
+        except RequestError as exc:
+            raise SharePointError(
+                f"No se pudieron listar las bibliotecas del sitio "
+                f"{self._site_url!r}: {exc}"
+            ) from exc
+
+        discos = response.get("value", [])
+
+        for disco in discos:
+            if str(disco.get("name", "")).casefold() == biblioteca.casefold():
+                self._drive_ids[biblioteca] = disco["id"]
+                return disco["id"]
+
+        disponibles = ", ".join(repr(d.get("name")) for d in discos)
+        raise SharePointError(
+            f"No se encontró la biblioteca {biblioteca!r} en el sitio "
+            f"{self._site_url!r}. Disponibles: {disponibles}."
+        )
 
     def _obtener_id_lista(self, list_name: str) -> str:
         if list_name in self._list_ids:
